@@ -3,14 +3,20 @@
   ******************************************************************************
   * @file           : main.c
   * @brief          : Main program body
-  * Proiect: Sistem inglobat bazat pe microcontroler ARM (STM32F429) pentru 
-  * citirea temperaturii/umiditatii (DHT11) si actionarea unui ventilator.
+  * Proiect: Sistem inglobat bazat pe microcontroler ARM (STM32F429) pentru
+  * citirea temperaturii/umiditatii (DHT11) si actionarea unui ventilator cu MOSFET.
   *
+  * Cerinte:
+  * - DHT11 pe PB0 (Data)
+  * - Ventilator controlat de MOSFET pe PB1 (Gate)
+  * - Status LED pe PG14 (LD3)
+  * - Comunicare UART1 @ 9600 baud pentru log-uri.
+  * - Control ventilator cu Histerezis (Pornire >= 27C, Oprire < 27C).
+  *
+  * Obiectiv: Ventilatorul este OPRIT implicit și pornește DOAR când Temp >= 27C.
+  * Se opreste imediat cand Temp < 27C (Histerezis eliminat).
   ******************************************************************************
   * @attention
-  *
-  * <h2><center>&copy; Copyright (c) 2020 STMicroelectronics.
-  * All rights reserved.</center></h2>
   *
   * This software component is licensed by ST under BSD 3-Clause license,
   * the "License"; You may not use this file except in compliance with the
@@ -47,19 +53,23 @@ typedef struct {
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
 // Definitii pentru pinul DHT11 (PB0 - DHT11_DATA)
-#define DHT11_PORT GPIOB
-#define DHT11_PIN GPIO_PIN_0
-// Definitie pentru pinul care controleaza ventilatorul (folosim LD4 - PG13 ca placeholder)
-#define FAN_PORT GPIOG
-#define FAN_PIN GPIO_PIN_13
-// Definitie pentru LED-ul de stare (folosim LD3 - PG14)
+#define DHT11_PORT      GPIOB
+#define DHT11_PIN       GPIO_PIN_0
+
+// Definitii pentru pinul care controleaza ventilatorul (PB1 - MOSFET Gate)
+#define FAN_PORT        GPIOB
+#define FAN_PIN         GPIO_PIN_1
+
+// Definitie pentru LED-ul de stare (PG14 - LD3)
 #define STATUS_LED_PORT GPIOG
-#define STATUS_LED_PIN GPIO_PIN_14
+#define STATUS_LED_PIN  GPIO_PIN_14
 
 
 // Limite pentru Histerezis
-#define TEMP_ON_LIMIT 27 	// Temperatura la care ventilatorul porneste (>=)
-#define TEMP_OFF_LIMIT 25 	// Temperatura la care ventilatorul se opreste (<)
+#define TEMP_ON_LIMIT   27 	// Temperatura la care ventilatorul porneste (>=)
+#define TEMP_OFF_LIMIT  27 	// MODIFICAT: Temperatura la care ventilatorul se opreste (<)
+/* Acum, TEMP_ON_LIMIT (27) si TEMP_OFF_LIMIT (27) sunt egale, eliminand banda de histerezis
+   si asigurand oprirea ventilatorului imediat ce T < 27. */
 
 /* USER CODE END PD */
 
@@ -75,8 +85,6 @@ UART_HandleTypeDef huart1;
 
 /* USER CODE BEGIN PV */
 DHT11_Data_t sensorData;
-// Variabila globala statica pentru a rula logica de debug doar o data
-static bool debug_timing_enabled = true; 
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -98,15 +106,7 @@ uint8_t DHT11_Read_Byte (void);
 bool DHT11_Read_Data (DHT11_Data_t *data);
 void Control_Fan_Hysteresis(uint8_t temperature);
 
-/* USER CODE END PFP */
-
-/* Private user code ---------------------------------------------------------*/
-/* USER CODE BEGIN 0 */
-
-/*
- * Retargeting pentru printf (la USART1) - ne permite sa folosim printf
- * in loc de HAL_UART_Transmit, util pentru debug.
- */
+/* Retargeting pentru printf la USART1 */
 #ifdef __GNUC__
   #define PUTCHAR_PROTOTYPE int __io_putchar(int ch)
 #else
@@ -115,9 +115,14 @@ void Control_Fan_Hysteresis(uint8_t temperature);
 
 PUTCHAR_PROTOTYPE
 {
-  HAL_UART_Transmit(&huart1, (uint8_t *)&ch, 1, 0xFFFF);	
+  HAL_UART_Transmit(&huart1, (uint8_t *)&ch, 1, 0xFFFF);
   return ch;
 }
+
+/* USER CODE END PFP */
+
+/* Private user code ---------------------------------------------------------*/
+/* USER CODE BEGIN 0 */
 
 // Functie de intarziere in microsecunde (foloseste Timerul 2)
 void TIM2_Start(void)
@@ -137,20 +142,19 @@ void Set_Pin_Output (GPIO_TypeDef *GPIOx, uint16_t GPIO_Pin)
 	GPIO_InitTypeDef GPIO_InitStruct = {0};
 	GPIO_InitStruct.Pin = GPIO_Pin;
 	GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
-	GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_VERY_HIGH; // Viteza mare pentru DHT11
-	GPIO_InitStruct.Pull = GPIO_NOPULL; // Setat ca in MX_GPIO_Init
+	GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_VERY_HIGH; 
+	GPIO_InitStruct.Pull = GPIO_NOPULL; 
 	HAL_GPIO_Init(GPIOx, &GPIO_InitStruct);
 }
 
-// Functie pentru a schimba pinul de date in mod Input
+// Functie pentru a schimba pinul de date in mod Input cu Pull-Up
 void Set_Pin_Input (GPIO_TypeDef *GPIOx, uint16_t GPIO_Pin)
 {
 	GPIO_InitTypeDef GPIO_InitStruct = {0};
 	GPIO_InitStruct.Pin = GPIO_Pin;
 	GPIO_InitStruct.Mode = GPIO_MODE_INPUT;
-	// CORECTIE CRITICA: Setam Pull-Up intern pentru a simula rezistorul extern, 
-	// obligatoriu pentru comunicatia cu DHT11.
-	GPIO_InitStruct.Pull = GPIO_PULLUP; 
+	// Setam Pull-Up intern pentru a simula rezistorul extern, obligatoriu pentru comunicatia cu DHT11.
+	GPIO_InitStruct.Pull = GPIO_PULLUP;	
 	HAL_GPIO_Init(GPIOx, &GPIO_InitStruct);
 }
 
@@ -174,11 +178,10 @@ void DHT11_Start (void)
 // 2. Asteapta si verifica raspunsul senzorului
 bool DHT11_Check_Response (void)
 {
-	// CORECTIE: Folosim timer-ul liber (free-running) pentru a gestiona timeout-urile, 
-	// fara a folosi Delay_us() care reseteaza contorul.
-	__HAL_TIM_SET_COUNTER(&htim2, 0); 
+	// Folosim timer-ul liber (free-running) pentru a gestiona timeout-urile
+	__HAL_TIM_SET_COUNTER(&htim2, 0);	
 	
-	// Asteapta pana cand pinul este LOW (DHT11 trage LOW 80us)
+	// Pas 1: Asteapta ca pinul sa fie LOW (DHT11 trage LOW 80us)
 	while (HAL_GPIO_ReadPin(DHT11_PORT, DHT11_PIN) == GPIO_PIN_SET)
 	{
 		if (__HAL_TIM_GET_COUNTER(&htim2) > 100) { // Timeout de 100us
@@ -186,8 +189,8 @@ bool DHT11_Check_Response (void)
 		}
 	}
 	
-	__HAL_TIM_SET_COUNTER(&htim2, 0); 
-	// Asteapta pana cand pinul este HIGH (DHT11 trage HIGH 80us)
+	__HAL_TIM_SET_COUNTER(&htim2, 0);	
+	// Pas 2: Asteapta ca pinul sa fie HIGH (DHT11 trage HIGH 80us)
 	while (HAL_GPIO_ReadPin(DHT11_PORT, DHT11_PIN) == GPIO_PIN_RESET)
 	{
 		if (__HAL_TIM_GET_COUNTER(&htim2) > 100) { // Timeout de 100us
@@ -195,8 +198,8 @@ bool DHT11_Check_Response (void)
 		}
 	}
 	
-	__HAL_TIM_SET_COUNTER(&htim2, 0); 
-	// Asteapta ca senzorul sa incheie pulsul HIGH (aproximativ 80us)
+	__HAL_TIM_SET_COUNTER(&htim2, 0);	
+	// Pas 3: Asteapta ca senzorul sa incheie pulsul HIGH (pentru a incepe bitii de date)
 	while (HAL_GPIO_ReadPin(DHT11_PORT, DHT11_PIN) == GPIO_PIN_SET)
 	{
 		if (__HAL_TIM_GET_COUNTER(&htim2) > 100) { // Timeout de 100us
@@ -210,13 +213,9 @@ bool DHT11_Check_Response (void)
 // 3. Citeste un singur bit (0 sau 1)
 uint8_t DHT11_Read_Bit (void)
 {
-	// CORECTIE CRITICA: S-a simplificat logica pentru a masura corect doar pulsul HIGH.
-	// Buclele de asteptare nu trebuie sa reseteze contorul folosit pentru masurarea 
-	// pulsului de date, ci doar cel de timeout.
 	uint32_t high_time = 0;
-    static int bit_index = 0; 
 	
-	// Pas 1: Asteapta ca pinul sa treaca de la LOW la HIGH (sfarsitul perioadei de 50us LOW)
+	// Pas 1: Asteapta ca pinul sa treaca de la LOW la HIGH (sfarsitul perioadei de ~50us LOW)
 	__HAL_TIM_SET_COUNTER(&htim2, 0);
 	while (HAL_GPIO_ReadPin(DHT11_PORT, DHT11_PIN) == GPIO_PIN_RESET)
 	{
@@ -233,25 +232,9 @@ uint8_t DHT11_Read_Bit (void)
 	}
 	
 	high_time = __HAL_TIM_GET_COUNTER(&htim2); // Citeste durata pulsului HIGH
-
-    // Logica de debug: Afiseaza timpul masurat in us pentru primii 8 biti
-    if (debug_timing_enabled && bit_index < 8) {
-        printf("[RAW BIT %d] HIGH Pulse: %lu us, Value: %d\r\n", 
-               bit_index, 
-               high_time, 
-               (high_time > 45));
-    }
-    bit_index++;
-    if (bit_index >= 40) {
-        bit_index = 0; // Reset index pentru urmatorul ciclu complet
-    }
-
-	// Pragul de 45us este OK.
-	if (high_time > 45) {
-		return 1;
-	} else {
-		return 0;
-	}
+	
+	// Pragul de 45us distinge bitul 0 de bitul 1.
+	return (high_time > 45) ? 1 : 0;
 }
 
 // 4. Citeste un octet (8 biti)
@@ -260,8 +243,8 @@ uint8_t DHT11_Read_Byte (void)
 	uint8_t i, byte = 0;
 	for (i = 0; i < 8; i++)
 	{
-		byte <<= 1; // Shifteaza la stanga
-		byte |= DHT11_Read_Bit(); // Citeste bitul si il adauga in octet
+		byte <<= 1; 
+		byte |= DHT11_Read_Bit(); 
 	}
 	return byte;
 }
@@ -282,18 +265,12 @@ bool DHT11_Read_Data (DHT11_Data_t *data)
 	}
 
 	// 3. Citeste cei 5 octeti
-	data->humidity_int = DHT11_Read_Byte(); // Octetul 1: Umiditate parte intreaga
-	data->humidity_dec = DHT11_Read_Byte(); // Octetul 2: Umiditate parte zecimala
-	data->temp_int = DHT11_Read_Byte(); 	// Octetul 3: Temperatura parte intreaga
-	data->temp_dec = DHT11_Read_Byte(); 	// Octetul 4: Temperatura parte zecimala
-	data->checksum = DHT11_Read_Byte(); 	// Octetul 5: Checksum
-    
-    // Opreste logica de debug dupa prima citire completa si reusita
-    if (debug_timing_enabled) {
-        printf("--- DEBUG TIMING TERMINAT ---\r\n");
-        debug_timing_enabled = false;
-    }
-
+	data->humidity_int = DHT11_Read_Byte(); 
+	data->humidity_dec = DHT11_Read_Byte(); 
+	data->temp_int = DHT11_Read_Byte(); 	
+	data->temp_dec = DHT11_Read_Byte(); 	
+	data->checksum = DHT11_Read_Byte(); 	
+	
 	// 4. Verifica Checksum-ul
 	uint8_t sum = data->humidity_int + data->humidity_dec + data->temp_int + data->temp_dec;
 
@@ -313,35 +290,38 @@ bool DHT11_Read_Data (DHT11_Data_t *data)
 }
 
 /*
- * Implementarea Histerezisului pentru ventilator
- * (Momentan doar afiseaza logica pe UART, nu afecteaza un pin real al ventilatorului)
+ * Implementarea Histerezisului pentru ventilator (Controlul se face pe PB1)
  */
 void Control_Fan_Hysteresis(uint8_t temperature)
 {
-	static bool fan_state = false; // Starea curenta a ventilatorului (LOW=Oprit, HIGH=Pornit)
+	// Starea curenta a ventilatorului (false=Oprit, true=Pornit).
+    // Variabila este statică, deci își păstrează valoarea între apeluri.
+	static bool fan_state = false; 
+    
+    // DEBUG: Afiseaza starea interna si temperatura
+    printf("DEBUG: Fan State (0=OFF, 1=ON): %d. Temp citita (int): %d C.\r\n", fan_state, temperature);
 
-	// Cazul 1: Ventilatorul este oprit si temperatura creste
+	// Cazul 1: Ventilatorul este oprit (starea implicită)
 	if (fan_state == false)
 	{
-		if (temperature >= TEMP_ON_LIMIT)
+		if (temperature >= TEMP_ON_LIMIT) // Temp >= 27C
 		{
-			HAL_GPIO_WritePin(FAN_PORT, FAN_PIN, GPIO_PIN_SET); // Porneste Ventilatorul (PG13/LD4)
+			HAL_GPIO_WritePin(FAN_PORT, FAN_PIN, GPIO_PIN_SET); // Porneste Ventilatorul (PB1 HIGH)
 			fan_state = true;
-			printf("Action: Fan ON (Temp >= %d C) - Pin PG13 SET\r\n", TEMP_ON_LIMIT);
+			printf("Action: Fan ON (Temp >= %d C) - MOSFET PB1 HIGH\r\n", TEMP_ON_LIMIT);
 		}
 	}
-	// Cazul 2: Ventilatorul este pornit si temperatura scade
+	// Cazul 2: Ventilatorul este pornit
 	else // fan_state == true
 	{
-		if (temperature < TEMP_OFF_LIMIT)
+		if (temperature < TEMP_OFF_LIMIT) // Temp < 27C (deoarece TEMP_OFF_LIMIT = 27)
 		{
-			HAL_GPIO_WritePin(FAN_PORT, FAN_PIN, GPIO_PIN_RESET); // Opreste Ventilatorul (PG13/LD4)
+			HAL_GPIO_WritePin(FAN_PORT, FAN_PIN, GPIO_PIN_RESET); // Opreste Ventilatorul (PB1 LOW)
 			fan_state = false;
-			printf("Action: Fan OFF (Temp < %d C) - Pin PG13 RESET\r\n", TEMP_OFF_LIMIT);
+			printf("Action: Fan OFF (Temp < %d C) - MOSFET PB1 LOW\r\n", TEMP_OFF_LIMIT);
 		}
 	}
-	// Daca temperatura este intre TEMP_OFF_LIMIT si TEMP_ON_LIMIT,
-	// starea ventilatorului ramane neschimbata (efect de histerezis).
+	// Daca temperatura este intre 27C si 27C (deci exact 27C), starea ventilatorului ramane neschimbata.
 }
 
 /* USER CODE END 0 */
@@ -378,9 +358,14 @@ int main(void)
   MX_USART1_UART_Init();
   MX_TIM2_Init();
   /* USER CODE BEGIN 2 */
-	printf("\n\r--- Proiect S.I. - Citire DHT11 si Control Ventilator ---\n\r");
-	printf("Verificare DHT11 pe PB0. LED Status pe PG14 (LD3). LED Fan pe PG13 (LD4).\r\n");
+	printf("\n\r--- Proiect S.I. - DHT11 + Ventilator cu MOSFET ---\n\r");
+	printf("DHT11 pe PB0, ventilator controlat de MOSFET (gate pe PB1).\r\n");
+	printf("Status LED pe PG14 (LD3). UART1 @ 9600 baud.\r\n");
+
 	TIM2_Start(); // Porneste Timerul pentru functia Delay_us
+    
+    // Asigura că ventilatorul este OPRIT la pornirea MCU
+    HAL_GPIO_WritePin(FAN_PORT, FAN_PIN, GPIO_PIN_RESET); 
 
   /* USER CODE END 2 */
 
@@ -404,12 +389,12 @@ int main(void)
 	}
 	else
 	{
-		// Daca citirea nu a reusit (Eroare de Raspuns sau CRC), nu schimba starea ventilatorului
+		// Daca citirea nu a reusit, afiseaza mesaj de eroare
 		printf("Eroare la citirea DHT11. Se reincearca...\r\n");
 	}
 
-	// 3. Asteapta cel putin 1 secunda inainte de urmatoarea citire (min 1 sec cerut de DHT11)
-	HAL_Delay(2000); // Asteptam 2 secunde pentru a fi siguri
+	// 3. Asteapta 2 secunde inainte de urmatoarea citire
+	HAL_Delay(2000); 
   }
   /* USER CODE END 3 */
 }
@@ -455,9 +440,7 @@ void SystemClock_Config(void)
   */
   RCC_ClkInitStruct.ClockType = RCC_CLOCKTYPE_HCLK|RCC_CLOCKTYPE_SYSCLK
                               |RCC_CLOCKTYPE_PCLK1|RCC_CLOCKTYPE_PCLK2;
-  // CORECTIE: S-a schimbat SYSCLKSOURCE (toate majusculele) cu SYSCLKSource (camel case)
-  // pentru a fi compatibil cu versiunea de HAL folosita.
-  RCC_ClkInitStruct.SYSCLKSource = RCC_SYSCLKSOURCE_PLLCLK; 
+  RCC_ClkInitStruct.SYSCLKSource = RCC_SYSCLKSOURCE_PLLCLK;	
   RCC_ClkInitStruct.AHBCLKDivider = RCC_SYSCLK_DIV1;
   RCC_ClkInitStruct.APB1CLKDivider = RCC_HCLK_DIV4;
   RCC_ClkInitStruct.APB2CLKDivider = RCC_HCLK_DIV2;
@@ -487,9 +470,8 @@ static void MX_TIM2_Init(void)
 
   /* USER CODE END TIM2_Init 1 */
   htim2.Instance = TIM2;
-  // TIM2 Clock = 90 MHz (APB1 Timer Clock)
-  // CORECTIE CRITICA: Prescaler = (90,000,000 / 1,000,000) - 1 = 89 pentru 1 us tick
-  htim2.Init.Prescaler = 89; 
+  // TIM2 Clock = 90 MHz. Prescaler = (90,000,000 / 1,000,000) - 1 = 89 pentru 1 us tick
+  htim2.Init.Prescaler = 89;	
   htim2.Init.CounterMode = TIM_COUNTERMODE_UP;
   htim2.Init.Period = 0xFFFFFFFF; // Perioada maxima (32-bit timer)
   htim2.Init.ClockDivision = TIM_CLOCKDIVISION_DIV1;
@@ -543,11 +525,6 @@ static void MX_USART1_UART_Init(void)
     Error_Handler();
   }
   /* USER CODE BEGIN USART1_Init 2 */
-	// Comentam linia de SET_BIT care seteaza flag-ul de intrerupere pe RX, 
-	// deoarece nu ai implementat functia de intrerupere in codul dat.
-	// SET_BIT(huart1.Instance->CR1, USART_CR1_RXNEIE); 
-  // HAL_NVIC_SetPriority(USART1_IRQn, 0, 0);
-  // HAL_NVIC_EnableIRQ(USART1_IRQn);
 
   /* USER CODE END USART1_Init 2 */
 
@@ -572,9 +549,11 @@ static void MX_GPIO_Init(void)
   __HAL_RCC_GPIOG_CLK_ENABLE();
 
   /*Configure GPIO pin Output Level */
-  HAL_GPIO_WritePin(DHT11_PORT, DHT11_PIN, GPIO_PIN_RESET); // Seteaza initial pinul LOW
+  // PB0 (DHT11) si PB1 (FAN/MOSFET) sunt setate LOW initial
+  HAL_GPIO_WritePin(GPIOB, DHT11_PIN|FAN_PIN, GPIO_PIN_RESET);
 
   /*Configure GPIO pin Output Level */
+  // PG14 (LD3) este setat LOW initial
   HAL_GPIO_WritePin(GPIOG, LD3_Pin|LD4_Pin, GPIO_PIN_RESET);
 
   /*Configure GPIO pin : USER_Pin (GPIOA, GPIO_PIN_0) */
@@ -584,13 +563,21 @@ static void MX_GPIO_Init(void)
   HAL_GPIO_Init(USER_GPIO_Port, &GPIO_InitStruct);
 
   /*Configure GPIO pin : DHT11_DATA_Pin (GPIOB, GPIO_PIN_0) */
+  // Pinul DHT11 este initial configurat ca Output pentru semnalul de Start
   GPIO_InitStruct.Pin = DHT11_PIN;
-  GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP; // Initial e setat pe Output (pentru semnalul de start)
+  GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP; 
   GPIO_InitStruct.Pull = GPIO_NOPULL;
   GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_VERY_HIGH;
   HAL_GPIO_Init(DHT11_PORT, &GPIO_InitStruct);
 
-  /*Configure GPIO pins : LD3_Pin (PG14) LD4_Pin (PG13 - Fan Placeholder) */
+  /*Configure GPIO pin : FAN_PIN (GPIOB, GPIO_PIN_1 - MOSFET Gate) */
+  GPIO_InitStruct.Pin = FAN_PIN;
+  GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
+  GPIO_InitStruct.Pull = GPIO_NOPULL;
+  GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_MEDIUM;
+  HAL_GPIO_Init(FAN_PORT, &GPIO_InitStruct);
+
+  /*Configure GPIO pins : LD3_Pin (PG14) LD4_Pin (PG13) */
   GPIO_InitStruct.Pin = LD3_Pin|LD4_Pin;
   GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
   GPIO_InitStruct.Pull = GPIO_NOPULL;
@@ -612,6 +599,10 @@ void Error_Handler(void)
   /* USER CODE BEGIN Error_Handler_Debug */
   /* User can add his own implementation to report the HAL error return state */
   printf("Error Handler triggered!\r\n");
+  __disable_irq();
+  while (1)
+  {
+  }
   /* USER CODE END Error_Handler_Debug */
 }
 
@@ -627,7 +618,7 @@ void assert_failed(uint8_t *file, uint32_t line)
 {
   /* USER CODE BEGIN 6 */
   /* User can add his own implementation to report the file name and line number,
-     tex: printf("Wrong parameters value: file %s on line %d\r\n", file, line) */
+     ex: printf("Wrong parameters value: file %s on line %d\r\n", file, line) */
   /* USER CODE END 6 */
 }
 #endif /* USE_FULL_ASSERT */
